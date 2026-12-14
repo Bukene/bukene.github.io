@@ -32,6 +32,8 @@
     #pi-status {
       font-size: 13px;
       color: #e2d9ff;
+      max-width: 100%;
+      word-break: break-word;
     }
     .pi-actions {
       display: flex;
@@ -78,12 +80,35 @@
     const frameEl = document.getElementById("app-frame");
 
     let currentUser = null;
+    let isPaymentRunning = false;
 
     function setStatus(msg) {
       statusEl.textContent = "Hali: " + msg;
     }
 
-    // 1. Anzisha Pi SDK (weka sandbox: false ukiwa tayari kwa Mainnet)
+    async function postJson(url, payload) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
+
+      let data = null;
+      try {
+        data = await res.json();
+      } catch (_) {
+        data = null;
+      }
+
+      if (!res.ok) {
+        const errMsg = (data && (data.error || data.message)) || ("HTTP " + res.status);
+        throw new Error(errMsg);
+      }
+
+      return data;
+    }
+
+    // 1. Anzisha Pi SDK (sandbox: false kwa Mainnet)
     if (window.Pi) {
       Pi.init({ version: "2.0", sandbox: false });
       setStatus("Pi SDK iko tayari. Bonyeza 'Ingia na Pi'.");
@@ -91,13 +116,26 @@
       setStatus("Pi SDK haikupatikana. Fungua ndani ya Pi Browser.");
     }
 
-    // Callback ya malipo yaliyokwama/kukatizwa awali
-    function onIncompletePaymentFound(payment) {
-      setStatus("Malipo ya awali yamepatikana (ID: " + payment.identifier + "). Kamilisha kwenye backend yako.");
-      console.log("Incomplete payment:", payment);
+    // Malipo yaliyokwama/kukatizwa awali
+    async function onIncompletePaymentFound(payment) {
+      console.warn("Incomplete payment found:", payment);
+      setStatus("Malipo ya awali yamepatikana (" + payment.identifier + "). Yanakamilishwa...");
+
+      try {
+        const txid = payment.transaction && payment.transaction.txid;
+        if (txid) {
+          await postJson("/api/complete", { paymentId: payment.identifier, txid });
+          setStatus("Malipo ya awali yamekamilishwa. Tayari kwa malipo mapya.");
+        } else {
+          setStatus("Malipo ya awali hayana txid bado. Jaribu tena au kagua kwenye Pi.");
+        }
+      } catch (err) {
+        console.error("Incomplete payment completion error:", err);
+        setStatus("Imeshindwa kukamilisha malipo ya awali: " + err.message);
+      }
     }
 
-    // 2. Pi Sign In (Pi.authenticate)
+    // 2. Kuingia na Pi (Pi.authenticate)
     async function signInWithPi() {
       if (!window.Pi) {
         alert("Tafadhali fungua kiungo hiki ndani ya Pi Browser.");
@@ -114,12 +152,14 @@
 
         setStatus("Umeingia kama @" + currentUser.username);
         payBtn.disabled = false;
+        loginBtn.textContent = "@" + currentUser.username;
 
-        // Tuma taarifa ya mtumiaji aliyeingia kwenye iframe (kama app yako inaisikiliza)
-        frameEl.contentWindow.postMessage(
-          { type: "PI_AUTH_SUCCESS", user: currentUser, accessToken: auth.accessToken },
-          "*"
-        );
+        if (frameEl.contentWindow) {
+          frameEl.contentWindow.postMessage(
+            { type: "PI_AUTH_SUCCESS", user: currentUser, accessToken: auth.accessToken },
+            "*"
+          );
+        }
       } catch (err) {
         console.error("Pi auth error:", err);
         setStatus("Imeshindwa kuingia na Pi. Hakikisha uko ndani ya Pi Browser.");
@@ -129,49 +169,83 @@
 
     // 3. Ombi la Malipo ya Pi (Pi.createPayment)
     async function payWithPi(amount = 0.01, memo = "Malipo - Bukene Yard Pi Music") {
+      if (!window.Pi) {
+        alert("Tafadhali fungua ndani ya Pi Browser.");
+        return;
+      }
       if (!currentUser) {
         alert("Ingia kwanza na Pi kabla ya kulipa.");
         return;
       }
+      if (isPaymentRunning) {
+        return;
+      }
 
+      isPaymentRunning = true;
       payBtn.disabled = true;
-      setStatus("Inaanzisha ombi la malipo...");
+      setStatus("Inaanzisha ombi la malipo (" + amount + " Pi)...");
 
       try {
         await Pi.createPayment(
           {
-            amount: amount,
+            amount: Number(amount),
             memo: memo,
             metadata: { app: "bukene-yard-pi-music", user: currentUser.username }
           },
           {
-            onReadyForServerApproval: function (paymentId) {
-              setStatus("Inasubiri uthibitisho wa seva (paymentId: " + paymentId + ")...");
-              // KUMBUKA: Kwa uzalishaji kamili (production), tuma paymentId kwenye server/backend yako
-              // ili iite Pi API (/v2/payments/{paymentId}/approve) kwa kutumia API Key yako ya siri.
-              console.log("Approve on backend:", paymentId);
+            onReadyForServerApproval: async function (paymentId) {
+              setStatus("Inathibitisha malipo kwenye seva (/api/approve)...");
+              try {
+                await postJson("/api/approve", { paymentId });
+                setStatus("Imethibitishwa na seva. Thibitisha kwenye Pi Wallet...");
+              } catch (err) {
+                console.error("Approve error:", err);
+                setStatus("Kosa kwenye /api/approve: " + err.message);
+                throw err;
+              }
             },
-            onReadyForServerCompletion: function (paymentId, txid) {
-              setStatus("Malipo yamethibitishwa kwenye blockchain (txid: " + txid + "). Inakamilisha...");
-              // Tuma paymentId na txid kwenye backend yako iite /v2/payments/{paymentId}/complete
-              console.log("Complete on backend:", paymentId, txid);
-              setStatus("Malipo yamekamilika! Asante.");
-              payBtn.disabled = false;
+
+            onReadyForServerCompletion: async function (paymentId, txid) {
+              setStatus("Inakamilisha malipo kwenye seva (/api/complete)...");
+              try {
+                await postJson("/api/complete", { paymentId, txid });
+                setStatus("Malipo yamekamilika kikamilifu! Asante.");
+
+                if (frameEl.contentWindow) {
+                  frameEl.contentWindow.postMessage(
+                    { type: "PI_PAYMENT_COMPLETED", paymentId, txid, amount },
+                    "*"
+                  );
+                }
+              } catch (err) {
+                console.error("Complete error:", err);
+                setStatus("Kosa kwenye /api/complete: " + err.message);
+                throw err;
+              } finally {
+                isPaymentRunning = false;
+                payBtn.disabled = false;
+              }
             },
+
             onCancel: function (paymentId) {
+              console.log("Payment cancelled:", paymentId);
               setStatus("Malipo yameghairiwa.");
+              isPaymentRunning = false;
               payBtn.disabled = false;
             },
+
             onError: function (error, payment) {
               console.error("Payment error:", error, payment);
-              setStatus("Hitilafu kwenye malipo.");
+              setStatus("Hitilafu kwenye malipo: " + (error && error.message ? error.message : "Angalia console"));
+              isPaymentRunning = false;
               payBtn.disabled = false;
             }
           }
         );
       } catch (err) {
         console.error("createPayment error:", err);
-        setStatus("Imeshindwa kuanzisha malipo.");
+        setStatus("Imeshindwa kuanzisha malipo: " + (err && err.message ? err.message : ""));
+        isPaymentRunning = false;
         payBtn.disabled = false;
       }
     }
